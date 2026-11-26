@@ -386,6 +386,7 @@ export default function VoiceScreen() {
   const [serverOnline, setServerOnline]   = useState<boolean | null>(null);
   const [serverVersionMismatch, setServerVersionMismatch] = useState(false);
   const healthFailCount = useRef(0);
+  const [weeklyUsagePct, setWeeklyUsagePct] = useState<number | null>(null);
 
   useEffect(() => {
     const show = Keyboard.addListener('keyboardDidShow', () => {
@@ -409,9 +410,35 @@ export default function VoiceScreen() {
     return () => clearInterval(timer);
   }, []);
 
+  // Weekly usage %: the server itself only refreshes this once an hour, so
+  // there's no point asking more often than that from here.
+  useEffect(() => {
+    if (!settingsReady || !serverUrl || !serverApiKey) return;
+    async function fetchUsage() {
+      try {
+        const r = await fetch(`${serverUrl}/usage`, { headers: apiHeaders() });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (typeof data.weekly_pct === 'number') setWeeklyUsagePct(data.weekly_pct);
+      } catch {}
+    }
+    fetchUsage();
+    const timer = setInterval(fetchUsage, 15 * 60 * 1000);
+    return () => clearInterval(timer);
+  }, [settingsReady, serverUrl, serverApiKey]);
+
   useEffect(() => {
     if (lockTimeout === 0 || pinMode !== 'unlocked') return;
     const interval = setInterval(() => {
+      // Actively busy (recording a long voice message, waiting on a reply,
+      // or playing one back) counts as activity even with no touch — a long
+      // dictation or a long wait shouldn't get cut off by the PIN lock.
+      // Passive wake-word listening doesn't count: the phone can sit
+      // unattended in that state for a long time, so the lock still applies.
+      if (status === 'recording' || status === 'processing' || status === 'speaking') {
+        lastActivityRef.current = Date.now();
+        return;
+      }
       if (Date.now() - lastActivityRef.current > lockTimeout * 60 * 1000) {
         Keyboard.dismiss();
         encryptionKeyRef.current = null;
@@ -419,7 +446,7 @@ export default function VoiceScreen() {
       }
     }, 30_000);
     return () => clearInterval(interval);
-  }, [lockTimeout, pinMode]);
+  }, [lockTimeout, pinMode, status]);
 
   function resetActivity() { lastActivityRef.current = Date.now(); }
 
@@ -1340,7 +1367,7 @@ export default function VoiceScreen() {
   async function playBeep(type: 'start' | 'end' = 'start') {
     try {
       const boost = type === 'end' ? 0.3 : 0.2;
-      const { volume: current } = await VolumeManager.getVolume({ type: 'music' });
+      const { volume: current } = await VolumeManager.getVolume();
       VolumeManager.setVolume(Math.min(1.0, current + boost), { type: 'music', showUI: false }).catch(() => {});
       const file = type === 'end' ? require('../../assets/beep_end.mp3') : require('../../assets/beep.mp3');
       const { sound } = await Audio.Sound.createAsync(file, { volume: 1.0 });
@@ -1473,6 +1500,51 @@ export default function VoiceScreen() {
     }
   }
 
+  // ── Ask Claude: fire-and-poll ──────────────────────────────────────────────
+  // A single request held open for the whole turn doesn't survive real mobile
+  // networks — carrier NAT can silently drop a long, quiet connection without
+  // telling either side, leaving this spinning forever even though the
+  // session already finished. /ask just starts the turn and hands back an
+  // id; poll /ask-status with it instead — short requests, so one dropped
+  // poll just means the next one re-syncs rather than losing the result.
+  function sleepOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) { reject(new DOMException('Aborted', 'AbortError')); return; }
+      const onAbort = () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); };
+      const t = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  async function askAndWait(text: string, source: 'voice' | undefined, signal: AbortSignal): Promise<{ text: string; speech_text?: string }> {
+    const askRes = await fetch(`${serverUrl}/ask?session=${encodeURIComponent(currentSession)}&lock=${sessionLocking}`, {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(source ? { text, source } : { text }),
+      signal,
+    });
+    if (!askRes.ok) {
+      const err = await askRes.json().catch(() => ({}));
+      throw new Error(err.detail || `Server error: ${askRes.status}`);
+    }
+    const { id } = await askRes.json();
+    while (true) {
+      await sleepOrAbort(2000, signal);
+      let task: any;
+      try {
+        const statusRes = await fetch(`${serverUrl}/ask-status?id=${encodeURIComponent(id)}`, { headers: apiHeaders(), signal });
+        if (!statusRes.ok) continue; // dropped/odd poll — task keeps running server-side, just retry
+        task = await statusRes.json();
+      } catch (e: any) {
+        if (e?.name === 'AbortError') throw e;
+        continue; // network hiccup on this one poll — try again
+      }
+      if (task.status === 'done') return { text: task.text ?? 'No response', speech_text: task.speech_text };
+      if (task.status === 'error') throw new Error(task.detail || 'Ask failed');
+      // still "running" — keep polling
+    }
+  }
+
   // ── Send recording to STT → Claude → TTS ──────────────────────────────────
   async function sendRecording() {
     if (!recordingRef.current) return;
@@ -1506,17 +1578,7 @@ export default function VoiceScreen() {
 
       lastScreenChangeRef.current = Date.now();
       askStartedRef.current = true;
-      const askRes = await fetch(`${serverUrl}/ask?session=${encodeURIComponent(currentSession)}&lock=${sessionLocking}`, {
-        method: 'POST',
-        headers: apiHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text, source: 'voice' }),
-        signal: abort.signal,
-      });
-      if (!askRes.ok) {
-        const err = await askRes.json().catch(() => ({}));
-        throw new Error(err.detail || `Server error: ${askRes.status}`);
-      }
-      const { text: claudeText = 'No response', speech_text } = await askRes.json();
+      const { text: claudeText, speech_text } = await askAndWait(text, 'voice', abort.signal);
       appendMessage({ role: 'claude', text: claudeText, speechText: speech_text });
       refreshSession();
 
@@ -1546,17 +1608,7 @@ export default function VoiceScreen() {
       abortControllerRef.current = abort;
       lastScreenChangeRef.current = Date.now();
       askStartedRef.current = true;
-      const askRes = await fetch(`${serverUrl}/ask?session=${encodeURIComponent(currentSession)}&lock=${sessionLocking}`, {
-        method: 'POST',
-        headers: apiHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text }),
-        signal: abort.signal,
-      });
-      if (!askRes.ok) {
-        const err = await askRes.json().catch(() => ({}));
-        throw new Error(err.detail || `Server error: ${askRes.status}`);
-      }
-      const { text: claudeText = 'No response', speech_text } = await askRes.json();
+      const { text: claudeText, speech_text } = await askAndWait(text, undefined, abort.signal);
       appendMessage({ role: 'claude', text: claudeText, speechText: speech_text });
       refreshSession();
       if (ttsEnabled) {
@@ -1596,7 +1648,7 @@ export default function VoiceScreen() {
       setStatus('listening');
       VolumeManager.getRingerMode().then((mode) => {
         if (mode !== RINGER_MODE.silent && mode !== RINGER_MODE.vibrate) {
-          VolumeManager.getVolume({ type: 'system' }).then(({ volume }) => {
+          VolumeManager.getVolume().then(({ volume }) => {
             anchorSavedRingerRef.current = volume;
             VolumeManager.setVolume(0, { type: 'system', showUI: false }).catch(() => {});
           }).catch(() => {});
@@ -1709,17 +1761,7 @@ export default function VoiceScreen() {
       appendMessage({ role: 'user', text });
       lastScreenChangeRef.current = Date.now();
       askStartedRef.current = true;
-      const askRes = await fetch(`${serverUrl}/ask?session=${encodeURIComponent(currentSession)}&lock=${sessionLocking}`, {
-        method: 'POST',
-        headers: apiHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ text, source: 'voice' }),
-        signal: abort.signal,
-      });
-      if (!askRes.ok) {
-        const err = await askRes.json().catch(() => ({}));
-        throw new Error(err.detail || `Server error: ${askRes.status}`);
-      }
-      const { text: claudeText = 'No response', speech_text } = await askRes.json();
+      const { text: claudeText, speech_text } = await askAndWait(text, 'voice', abort.signal);
       appendMessage({ role: 'claude', text: claudeText, speechText: speech_text });
       refreshSession();
       if (ttsEnabled) {
@@ -1848,6 +1890,11 @@ export default function VoiceScreen() {
     const isSetup = pinMode === 'setup';
     return (
       <KeyboardAvoidingView style={styles.pinScreen} behavior="padding">
+        {/* Auto-lock can flip pinMode to 'enter' mid-wait (it doesn't check
+            status) — without this, that switches to this whole other return
+            branch and silently drops the KeepAwake below, exactly while
+            still waiting on a response. */}
+        {status === 'processing' && <KeepAwake />}
         {updateVersion && (
           <TouchableOpacity
             onPress={() => Linking.openURL('https://github.com/dim4ai/claude-wheel/releases/latest')}
@@ -1892,7 +1939,11 @@ export default function VoiceScreen() {
 
   return (
     <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === 'ios' ? 'padding' : 'height'} onTouchStart={resetActivity}>
-      {pinMode === 'unlocked' && <KeepAwake />}
+      {/* Also stay awake while actively waiting on a server response (status
+          'processing'), even if the PIN auto-lock already kicked in — the
+          wait can run well past lockTimeout, and losing the screen partway
+          through is exactly what let the phone sleep through a real answer. */}
+      {(pinMode === 'unlocked' || status === 'processing') && <KeepAwake />}
       <View style={styles.header} onLayout={e => setHeaderH(e.nativeEvent.layout.height)}>
         <TouchableOpacity onPress={() => { loadSessions(); setNewSessionName(''); setNewSessionDir(''); setDirEdited(false); setSessionsOpen(true); }}>
           <Text style={styles.title}>Claude Wheel <Text style={styles.version}>v{APP_VERSION}</Text></Text>
@@ -1905,9 +1956,12 @@ export default function VoiceScreen() {
           <TouchableOpacity style={styles.settingsBtn} onPress={() => { setTtsEnabled(v => { const next = !v; saveSettings({ ttsEnabled: next }); return next; }); }}>
             <Text style={styles.settingsBtnText}>{ttsEnabled ? '🔊' : '🔇'}</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.settingsBtn} onPress={() => setCommandsMenuOpen(true)}>
-            <Text style={[styles.settingsBtnText, { color: '#87AEBF', fontWeight: 'bold' }]}>C</Text>
-          </TouchableOpacity>
+          <View style={{ alignItems: 'center' }}>
+            <TouchableOpacity style={styles.settingsBtn} onPress={() => setCommandsMenuOpen(true)}>
+              <Text style={[styles.settingsBtnText, { color: '#87AEBF', fontWeight: 'bold' }]}>C</Text>
+            </TouchableOpacity>
+            {weeklyUsagePct !== null && <Text style={styles.clockText}>{weeklyUsagePct}%</Text>}
+          </View>
           <View style={{ alignItems: 'center' }}>
             <TouchableOpacity style={styles.settingsBtn} onPress={() => setSettingsOpen(true)}>
               <View style={styles.settingsBtnRow}>

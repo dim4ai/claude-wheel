@@ -70,7 +70,11 @@ def _validate_api_key(key: str):
 
 _validate_api_key(API_KEY)
 STT_LANGUAGE   = os.environ.get("STT_LANGUAGE", "ru")  # set to empty string for auto-detect
-ASK_TIMEOUT    = int(os.environ.get("ASK_TIMEOUT", "600"))
+# /ask runs each turn in the background now (see ask_tasks below), not inside
+# one held-open HTTP request, so this is just a safety cap against a truly
+# wedged session looping forever — not a normal-case limit on how long a
+# real turn is allowed to take.
+ASK_TIMEOUT    = int(os.environ.get("ASK_TIMEOUT", "1800"))
 IDLE_TIMEOUT   = int(os.environ.get("IDLE_TIMEOUT", "1800"))  # 30 min default
 SESSIONS_CONF  = os.path.join(os.path.dirname(__file__), os.environ.get("SESSIONS_LIST", "sessions-list.txt"))
 SSH_CREDS_FILE = os.path.join(os.path.dirname(__file__), "ssh-connections.json")
@@ -562,15 +566,56 @@ class AskRequest(BaseModel):
     text: str
     source: str | None = None  # "voice" when text came from STT, for the garbled-transcription hint below
 
+# Each /ask turn runs as a background task, keyed by a one-off id, instead of
+# inside one HTTP request held open for the whole turn — a connection kept
+# open and silent for minutes doesn't survive real mobile networks (carrier
+# NAT can drop it with neither side told, leaving the phone spinning forever
+# even though the session finished). /ask just starts the turn and hands back
+# an id; the caller polls /ask-status with it, and a dropped poll just means
+# the next one re-syncs instead of losing the result.
+ask_tasks: dict[str, dict] = {}
+
+def _prune_ask_tasks(max_age: float = 3600):
+    cutoff = time.time() - max_age
+    for tid, t in list(ask_tasks.items()):
+        if t["status"] != "running" and t["created"] < cutoff:
+            del ask_tasks[tid]
+
 @app.post("/ask")
 async def ask_claude(body: AskRequest, session: str = Query(...), lock: bool = Query(True), _=Depends(verify_key)):
-    """Send text to Claude tmux session, wait for response, return it."""
+    """Start a turn in the Claude tmux session in the background; poll
+    /ask-status with the returned id for the result."""
     sessions_conf = load_sessions()
     if session not in sessions_conf:
         raise HTTPException(status_code=404, detail=f"Session '{session}' not found")
 
-    work_dir = sessions_conf[session]
+    _prune_ask_tasks()
+    task_id = uuid.uuid4().hex
+    ask_tasks[task_id] = {"status": "running", "created": time.time()}
+    asyncio.create_task(_run_ask(task_id, session, sessions_conf[session], body, lock))
+    return {"id": task_id, "status": "running"}
 
+
+@app.get("/ask-status")
+def ask_status(id: str = Query(...), _=Depends(verify_key)):
+    task = ask_tasks.get(id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Unknown or expired ask task")
+    return task
+
+
+async def _run_ask(task_id: str, session: str, work_dir: str, body: AskRequest, lock: bool):
+    created = ask_tasks[task_id]["created"]
+    try:
+        await _run_ask_inner(task_id, session, work_dir, body, lock, created)
+    except HTTPException as e:
+        ask_tasks[task_id] = {"status": "error", "created": created, "detail": e.detail}
+    except Exception as e:
+        print(f"[ask] {session}: unhandled error: {e!r}", flush=True)
+        ask_tasks[task_id] = {"status": "error", "created": created, "detail": str(e)}
+
+
+async def _run_ask_inner(task_id: str, session: str, work_dir: str, body: AskRequest, lock: bool, created: float):
     async with (get_session_lock(session) if lock else contextlib.AsyncExitStack()):
         if not is_running(session) or not claude_alive(session):
             # A session restarting here (after being stopped, or after an
@@ -647,10 +692,11 @@ async def ask_claude(body: AskRequest, session: str = Query(...), lock: bool = Q
                 # gets rewritten for listening — otherwise the user loses the
                 # actual command/path they needed, left with only a spoken
                 # paraphrase of it.
-                result = {"text": strip_markdown(response)}
+                result = {"status": "done", "created": created, "text": strip_markdown(response)}
                 if needs_formatting(response):
                     result["speech_text"] = strip_markdown(await format_response(response))
-                return result
+                ask_tasks[task_id] = result
+                return
 
             now = time.time()
             if now - last_capture < 2:
@@ -683,8 +729,11 @@ async def ask_claude(body: AskRequest, session: str = Query(...), lock: bool = Q
                         print(f"[ask] {session}: pane went idle with no ENDENDENDENDEND "
                               f"(likely a command with no assistant-text reply, e.g. /compact)", flush=True)
                         fallback = "✓ Готово (без текстового ответа — вероятно, команда вроде /compact)"
-                        result = {"text": fallback, "speech_text": strip_markdown(await format_response(fallback))}
-                        return result
+                        ask_tasks[task_id] = {
+                            "status": "done", "created": created, "text": fallback,
+                            "speech_text": strip_markdown(await format_response(fallback)),
+                        }
+                        return
             else:
                 # Screen changed since the last control capture — re-check busy state.
                 idle_stable_count = 0
@@ -1456,6 +1505,39 @@ async def _idle_watcher():
                 print(f"[idle] closing inactive session: {session}", flush=True)
                 stop_session(session)
 
+
+# ── Weekly usage tracking ────────────────────────────────────────────────────
+# Refreshed hourly in the background with a plain, non-interactive `claude -p
+# "/usage"` call rather than per phone request — the weekly % barely moves
+# between checks, and polling it from every /ask would also, ironically,
+# spend a sliver of the budget it's reporting on.
+CLAUDE_BIN = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
+WEEKLY_USAGE_RE = re.compile(r"Current week \(all models\): (\d+)% used")
+usage_cache: dict = {"weekly_pct": None, "updated_at": 0.0}
+
+async def _refresh_usage():
+    while True:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                CLAUDE_BIN, "-p", "/usage",
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+            m = WEEKLY_USAGE_RE.search(stdout.decode(errors="replace"))
+            if m:
+                usage_cache["weekly_pct"] = int(m.group(1))
+                usage_cache["updated_at"] = time.time()
+            else:
+                print("[usage] couldn't find weekly line in /usage output", flush=True)
+        except Exception as e:
+            print(f"[usage] refresh failed: {e!r}", flush=True)
+        await asyncio.sleep(3600)
+
+@app.get("/usage")
+def usage(_=Depends(verify_key)):
+    return usage_cache
+
+
 @app.on_event("startup")
 async def startup():
     # Register already-running Claude sessions so idle watcher can track them
@@ -1466,6 +1548,7 @@ async def startup():
             if name in known:
                 last_activity[name] = time.time()
     asyncio.create_task(_idle_watcher())
+    asyncio.create_task(_refresh_usage())
 
 
 # ── Health check ────────────────────────────────────────────────────────────
